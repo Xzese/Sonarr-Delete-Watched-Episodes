@@ -86,6 +86,40 @@ def test_plex_opt_in_and_opt_out_genre_policy(env, plex_client):
     assert runner.discover_plex(env, 2) == {99: {101, 102}}
 
 
+def test_plex_sonarr_delete_tag_authorizes_show(env, plex_client):
+    _, _, show, _ = plex_client
+    show.genres = []
+    assert runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}
+    ) == {99: {101, 102}}
+
+
+def test_plex_sonarr_keep_tag_overrides_delete_genre(env, plex_client):
+    _, _, show, _ = plex_client
+    assert runner.discover_plex(
+        env, 2, sonarr_tags={99: {"keep"}}
+    ) == {}
+
+
+def test_plex_keep_genre_overrides_sonarr_delete_tag(env, plex_client):
+    _, _, show, _ = plex_client
+    show.genres.append(
+        type(show.genres[0])(show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show)
+    )
+    assert runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}
+    ) == {}
+
+
+def test_plex_default_delete_still_respects_sonarr_keep(env, plex_client):
+    _, _, show, _ = plex_client
+    show.genres = []
+    env["DEFAULT_DELETE"] = "true"
+    assert runner.discover_plex(
+        env, 2, sonarr_tags={99: {"keep"}}
+    ) == {}
+
+
 def test_plex_duplicate_episode_mapping_is_retained(env, plex_client):
     server, episodes, _, _ = plex_client
     server.library.section.return_value.search.return_value += [episodes[0]]
@@ -112,6 +146,55 @@ def test_plex_ambiguous_guid_is_retained(env, plex_client):
     assert runner.discover_plex(env, 2) == {99: {102}}
 
 
+def test_sonarr_series_tags_maps_delete_and_keep_case_insensitively():
+    client = Mock()
+    client.get_tag.return_value = [
+        {"id": 4, "label": "Delete"},
+        {"id": 5, "label": "KEEP"},
+        {"id": 3, "label": "HD-1080p"},
+    ]
+    client.get_series.return_value = [
+        {"tvdbId": 99, "tags": [4, 5, 3]},
+        {"tvdbId": 100, "tags": [3]},
+    ]
+
+    assert runner.sonarr_series_tags(client) == {
+        99: {"delete", "keep"},
+        100: set(),
+    }
+
+
+def test_sonarr_series_tags_allows_missing_keep_tag():
+    client = Mock()
+    client.get_tag.return_value = [{"id": 4, "label": "Delete"}]
+    client.get_series.return_value = [{"tvdbId": 99, "tags": [4]}]
+
+    assert runner.sonarr_series_tags(client) == {99: {"delete"}}
+
+
+def test_sonarr_series_tags_excludes_duplicate_tvdb_ids():
+    client = Mock()
+    client.get_tag.return_value = [{"id": 4, "label": "Delete"}]
+    client.get_series.return_value = [
+        {"tvdbId": 99, "tags": [4]},
+        {"tvdbId": 99, "tags": []},
+        {"tvdbId": 100, "tags": [4]},
+    ]
+
+    assert runner.sonarr_series_tags(client) == {100: {"delete"}}
+
+
+def test_sonarr_series_tags_rejects_duplicate_tag_labels():
+    client = Mock()
+    client.get_tag.return_value = [
+        {"id": 4, "label": "Delete"},
+        {"id": 6, "label": "delete"},
+    ]
+
+    with pytest.raises(runner.CleanupError):
+        runner.sonarr_series_tags(client)
+
+
 def jellyfin_client(monkeypatch, data_by_user):
     client = Mock()
     client.config.data = {"auth.server": "https://jellyfin.invalid"}
@@ -134,6 +217,7 @@ def fallback_library(env, client, sonarr_data, jellyfin_data, monkeypatch):
     show["ProviderIds"]["Imdb"] = "tt1234567"
     series = sonarr_data["series"][0]
     series.update(path="/sonarr/Fixture", imdbId="tt1234567")
+    client.get_series.side_effect = lambda **kwargs: deepcopy(sonarr_data["series"])
     files = []
     for number, (episode, sonarr_episode) in enumerate(
         zip(jellyfin_data["episodes"]["Items"], sonarr_data["episodes"]), 1
@@ -156,9 +240,24 @@ def fallback_library(env, client, sonarr_data, jellyfin_data, monkeypatch):
                 "relativePath": relative,
             }
         )
-    jellyfin_data["episodes"]["Items"][0]["ProviderIds"].pop("Tvdb")
-    client.get_series.side_effect = lambda **kwargs: deepcopy(sonarr_data["series"])
-    client.get_episode.side_effect = lambda **kwargs: deepcopy(sonarr_data["episodes"])
+
+    jellyfin_data["episodes"]["Items"][0]["ProviderIds"].pop("Tvdb", None)
+
+
+    def get_episode(id_, series=False):
+        if series:
+            return deepcopy(sonarr_data["episodes"])
+        return deepcopy(
+            next((item for item in sonarr_data["episodes"] if item["id"] == id_), {})
+        )
+
+    def update_episode(id_, payload):
+        item = next(item for item in sonarr_data["episodes"] if item["id"] == id_)
+        item.update(payload)
+        return {"id": id_, **payload}
+
+    client.get_episode.side_effect = get_episode
+    client.upd_episode.side_effect = update_episode
     client.get_episode_file.side_effect = lambda id_, series=False: (
         deepcopy(files) if series else deepcopy(next(f for f in files if f["id"] == id_))
     )
@@ -300,13 +399,16 @@ def test_jellyfin_fallback_revalidates_file_evidence_before_each_mutation(
             return result
 
         client.get_episode_file.side_effect = get_file
+
     else:
+        original_update = client.upd_episode.side_effect
 
         def update(id_, payload):
             episode["MediaSources"][0]["Size"] += 1
-            return {"id": id_, **payload}
+            return original_update(id_, payload)
 
         client.upd_episode.side_effect = update
+
     assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["results"][0]["status"] == (
@@ -517,22 +619,37 @@ def response(data, status=200):
 
 def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data):
     calls = []
+    episodes = deepcopy(sonarr_data["episodes"])
 
     def request(session, method, url, **kwargs):
         calls.append((method, url, kwargs))
         assert kwargs["timeout"] == (5, 30)
         assert kwargs["allow_redirects"] is False
+
         if "series?tvdbId=99" in url:
             return response(sonarr_data["series"])
+
         if method == "GET" and url.endswith("/episode"):
             assert kwargs["params"] == {"seriesId": 5}
-            return response(sonarr_data["episodes"])
+            return response(episodes)
+
+        if method == "GET" and "/episode/" in url:
+            episode_id = int(url.rsplit("/", 1)[1])
+            episode = next(item for item in episodes if item["id"] == episode_id)
+            return response(episode)
+
         if method == "GET" and url.endswith("/episodefile/10"):
             return response(sonarr_data["file"])
+
         if method == "PUT" and "/episode/" in url:
-            return response({"id": int(url.rsplit("/", 1)[1]), **kwargs["json"]})
+            episode_id = int(url.rsplit("/", 1)[1])
+            episode = next(item for item in episodes if item["id"] == episode_id)
+            episode.update(kwargs["json"])
+            return response(None, status=204)
+
         if method == "DELETE" and url.endswith("/episodefile/10"):
             return response(None, status=204)
+
         raise AssertionError(f"Unexpected HTTP call: {method} {url}")
 
     monkeypatch.setattr(requests.Session, "request", request)
@@ -541,6 +658,7 @@ def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data):
     plans, _ = plan_series(5, client.get_episode(5, series=True), {101, 102})
     plans, _ = attach_file_metadata(client, plans)
     results = execute_plans(client, plans, apply=True, revalidate=lambda p: True)
+
     assert results[0]["status"] == "deleted"
     mutations = [(method, url) for method, url, _ in calls if method != "GET"]
     assert mutations == [

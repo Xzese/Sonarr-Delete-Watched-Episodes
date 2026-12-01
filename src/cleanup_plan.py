@@ -179,7 +179,15 @@ def execute_plans(
             check(plan)
             for episode_id, _ in plan.episodes:
                 phase, attempted = "unmonitor", True
-                updated = client.upd_episode(episode_id, {"monitored": False})
+                # The PUT may succeed remotely even if PyArr cannot parse its
+                # response (for example, an empty HTTP 204 response). Confirm
+                # the resulting state with a separate GET instead.
+                try:
+                    client.upd_episode(episode_id, {"monitored": False})
+                except Exception:
+                    # The GET below is authoritative; never retry the mutation.
+                    pass
+                updated = client.get_episode(id_=episode_id)
                 if (
                     not isinstance(updated, dict)
                     or positive_id(updated.get("id")) != episode_id
