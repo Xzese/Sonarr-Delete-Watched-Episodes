@@ -38,7 +38,19 @@ def env(tmp_path):
 def client(sonarr_data):
     client = Mock()
     client.get_series.return_value = deepcopy(sonarr_data["series"])
-    client.get_episode.return_value = deepcopy(sonarr_data["episodes"])
+    episodes = deepcopy(sonarr_data["episodes"])
+
+    def get_episode(id_, series=False):
+        if series:
+            return deepcopy(episodes)
+        return deepcopy(next((item for item in episodes if item["id"] == id_), {}))
+
+    def update_episode(id_, payload):
+        item = next(item for item in episodes if item["id"] == id_)
+        item.update(payload)
+        return {"id": id_, **payload}
+
+    client.get_episode.side_effect = get_episode
     client.get_episode_file.return_value = deepcopy(sonarr_data["file"])
-    client.upd_episode.side_effect = lambda id_, payload: {"id": id_, **payload}
+    client.upd_episode.side_effect = update_episode
     return client

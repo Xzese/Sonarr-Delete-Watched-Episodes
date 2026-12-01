@@ -24,6 +24,68 @@ class Eligibility(dict):
         self.exclusions = []
 
 
+def sonarr_series_tags(client):
+    """Return recognized Sonarr tag labels indexed by unique TVDB series ID."""
+    tags = client.get_tag()
+    if not isinstance(tags, list):
+        raise CleanupError("Sonarr tag lookup must return a list.")
+
+    tag_ids = {}
+    for tag in tags:
+        if not isinstance(tag, dict) or not isinstance(tag.get("label"), str):
+            raise CleanupError("Sonarr returned an invalid tag definition.")
+
+        label = tag["label"].strip().casefold()
+        if not label:
+            raise CleanupError("Sonarr returned an empty tag label.")
+
+        tag_id = positive_id(tag.get("id"))
+        if label in tag_ids and tag_ids[label] != tag_id:
+            raise CleanupError("Sonarr returned ambiguous tag labels.")
+
+        tag_ids[label] = tag_id
+
+    recognized = {
+        label: tag_ids[label]
+        for label in ("delete", "keep")
+        if label in tag_ids
+    }
+
+    series_list = client.get_series()
+    if not isinstance(series_list, list):
+        raise CleanupError("Sonarr series lookup must return a list.")
+
+    result = {}
+    duplicates = set()
+
+    for series in series_list:
+        if not isinstance(series, dict) or series.get("tvdbId") in (None, ""):
+            continue
+
+        tvdb_id = positive_id(series["tvdbId"])
+        series_tags = series.get("tags", [])
+
+        if not isinstance(series_tags, list):
+            raise CleanupError("Sonarr series tags must be a list.")
+
+        assigned = {positive_id(tag_id) for tag_id in series_tags}
+        labels = {
+            label for label, tag_id in recognized.items()
+            if tag_id in assigned
+        }
+
+        if tvdb_id in result:
+            duplicates.add(tvdb_id)
+        else:
+            result[tvdb_id] = labels
+
+    for tvdb_id in duplicates:
+        result.pop(tvdb_id, None)
+
+    return result
+
+
+
 def require_env(env, name):
     value = env.get(name, "").strip()
     if not value:
@@ -144,7 +206,7 @@ def _tvdb(guids):
     return identifiers.pop() if len(identifiers) == 1 else None
 
 
-def discover_plex(env, days):
+def discover_plex(env, days, sonarr_tags=None):
     watch_policy(env, "plex")
     delete_default = env.get("DEFAULT_DELETE", "false").lower()
     if delete_default not in {"true", "false"}:
@@ -175,11 +237,28 @@ def discover_plex(env, days):
             duplicates.add(key)
         seen.add(key)
         genres = {genre.tag for genre in show.genres}
-        if "Keep" in genres or (delete_default == "false" and "Delete" not in genres):
+        tags = (sonarr_tags or {}).get(series_id, set())
+
+        plex_keep = "Keep" in genres
+        sonarr_keep = "keep" in tags
+        plex_delete = "Delete" in genres
+        sonarr_delete = "delete" in tags
+
+        if (
+            plex_keep
+            or sonarr_keep
+            or (
+                delete_default == "false"
+                and not plex_delete
+                and not sonarr_delete
+            )
+        ):
             eligible.exclusions.append(
-                f"Plex series {series_id}, episode {episode_id} retained: genre policy."
+                f"Series {series_id}, episode {episode_id} retained: "
+                "authorization policy."
             )
             continue
+
         try:
             raw = episode._data.attrib.get("lastViewedAt")
             played = datetime.fromtimestamp(positive_id(raw), timezone.utc)
@@ -431,7 +510,11 @@ def discover_eligible(env, *, sonarr_client=None):
     days = retention_days(env)
     service = env.get("MEDIA_SERVICE", "plex").lower()
     if service == "plex":
-        return discover_plex(env, days)
+        if sonarr_client is None:
+            raise CleanupError("Sonarr client is required for Plex discovery.")
+        return discover_plex(
+            env, days, sonarr_tags=sonarr_series_tags(sonarr_client)
+        )
     if service == "jellyfin":
         return discover_jellyfin(env, days, sonarr_client=sonarr_client)
     raise CleanupError("MEDIA_SERVICE must be plex or jellyfin.")

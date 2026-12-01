@@ -1,0 +1,20 @@
+
+services:
+  sonarr-delete-watched:
+    build: .
+    container_name: sonarr-delete-watched
+    env_file:
+      - .env
+    volumes:
+      - ./output:/app/output
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - sonarr_default
+    user: "1000:1000"
+    restart: "no"
+
+networks:
+  sonarr_default:
+    external: true
+
