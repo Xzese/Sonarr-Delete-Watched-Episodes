@@ -48,12 +48,14 @@ def test_shared_file_is_deleted_once(client, sonarr_data):
 @pytest.mark.parametrize("when", ["before_unmonitor", "before_delete"])
 def test_stale_membership_blocks_deletion(client, sonarr_data, when):
     plans = plans_for(client, sonarr_data)
-    changed = sonarr_data["episodes"] + [episode(3, 103)]
+    unmonitored = [dict(item, monitored=False) for item in sonarr_data["episodes"]]
+    changed = unmonitored + [episode(3, 103)]
     client.get_episode.side_effect = (
-        [changed] if when == "before_unmonitor" else [sonarr_data["episodes"], changed]
+        [changed] if when == "before_unmonitor" else [sonarr_data["episodes"], unmonitored, changed]
     )
     report = apply(client, plans)[0]
     assert report["status"] == ("blocked" if when == "before_unmonitor" else "unconfirmed")
+    assert "file membership" in report["reason"]
     client.del_episode_file.assert_not_called()
     if when == "before_unmonitor":
         client.upd_episode.assert_not_called()
@@ -197,14 +199,17 @@ def test_partial_failure_stops_remaining_operations(client, sonarr_data):
     client.del_episode_file.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    "response", [None, {}, {"id": 1, "monitored": True}, {"id": 7, "monitored": False}]
-)
-def test_unmonitor_must_be_confirmed(client, sonarr_data, response):
+@pytest.mark.parametrize("when", ["after_put", "before_delete"])
+def test_unmonitor_must_be_confirmed(client, sonarr_data, when):
     plans = plans_for(client, sonarr_data)
-    client.upd_episode.side_effect = None
-    client.upd_episode.return_value = response
-    assert apply(client, plans)[0]["status"] == "unconfirmed"
+    monitored = sonarr_data["episodes"]
+    unmonitored = [dict(item, monitored=False) for item in monitored]
+    client.get_episode.side_effect = (
+        [monitored, monitored] if when == "after_put" else [monitored, unmonitored, monitored]
+    )
+    report = apply(client, plans)[0]
+    assert report["status"] == "unconfirmed"
+    assert report["phase"] == ("unmonitor" if when == "after_put" else "revalidation_before_delete")
     client.del_episode_file.assert_not_called()
 
 

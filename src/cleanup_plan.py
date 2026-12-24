@@ -130,6 +130,20 @@ def operation_report(plan, status, **extra):
     return {**asdict(plan), "status": status, **extra}
 
 
+def unmonitored_episode_ids(episodes):
+    if not isinstance(episodes, list):
+        raise CleanupError("Sonarr episodes must be a complete list.")
+    states = {}
+    for episode in episodes:
+        if not isinstance(episode, dict):
+            raise CleanupError("Sonarr returned invalid episode metadata.")
+        episode_id = positive_id(episode.get("id"))
+        if episode_id in states:
+            raise CleanupError("Sonarr returned duplicate episode IDs.")
+        states[episode_id] = episode.get("monitored")
+    return {episode_id for episode_id, monitored in states.items() if monitored is False}
+
+
 def execute_plans(
     client, plans, *, apply=False, max_files=10, max_bytes=10_000_000_000, revalidate=None
 ):
@@ -159,13 +173,15 @@ def execute_plans(
     ):
         raise CleanupError("The plan exceeds a deletion limit. No changes were made.")
 
-    def check(plan):
+    def check(plan, *, unmonitored_ids=frozenset()):
         if revalidate(plan) is not True:
             raise CleanupError("Media eligibility or Sonarr series mapping changed.")
         fresh = client.get_episode(id_=plan.series_id, series=True)
         rechecked, _ = plan_series(plan.series_id, fresh, [tvdb for _, tvdb in plan.episodes])
         if replace(plan, identity=None) not in rechecked:
             raise CleanupError("Sonarr file membership or identifiers changed.")
+        if unmonitored_ids and not unmonitored_ids <= unmonitored_episode_ids(fresh):
+            raise CleanupError("Sonarr episode monitoring changed before deletion.")
         identity = file_identity(
             client.get_episode_file(plan.file_id), file_id=plan.file_id, series_id=plan.series_id
         )
@@ -177,27 +193,17 @@ def execute_plans(
         changed, attempted, phase = 0, False, "revalidation"
         try:
             check(plan)
+            phase, attempted = "unmonitor", True
             for episode_id, _ in plan.episodes:
-                phase, attempted = "unmonitor", True
-                # The PUT may succeed remotely even if PyArr cannot parse its
-                # response (for example, an empty HTTP 204 response). Confirm
-                # the resulting state with a separate GET instead.
-                try:
-                    client.upd_episode(episode_id, {"monitored": False})
-                except Exception:
-                    # The GET below is authoritative; never retry the mutation.
-                    pass
-                updated = client.get_episode(id_=episode_id)
-                if (
-                    not isinstance(updated, dict)
-                    or positive_id(updated.get("id")) != episode_id
-                    or updated.get("monitored") is not False
-                ):
-                    raise CleanupError("Sonarr did not confirm unmonitoring.")
-                changed += 1
+                client.upd_episode(episode_id, {"monitored": False})
+            expected = {episode_id for episode_id, _ in plan.episodes}
+            updated = client.get_episode(id_=plan.series_id, series=True)
+            changed = len(expected & unmonitored_episode_ids(updated))
+            if changed != len(expected):
+                raise CleanupError("Sonarr did not confirm unmonitoring.")
             # Unmonitor calls may take time; check again immediately before deletion.
             phase = "revalidation_before_delete"
-            check(plan)
+            check(plan, unmonitored_ids=expected)
             phase = "delete"
             client.del_episode_file(plan.file_id)
             results.append(operation_report(plan, "deleted", unmonitor_calls_confirmed=changed))

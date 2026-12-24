@@ -243,13 +243,10 @@ def fallback_library(env, client, sonarr_data, jellyfin_data, monkeypatch):
 
     jellyfin_data["episodes"]["Items"][0]["ProviderIds"].pop("Tvdb", None)
 
-
     def get_episode(id_, series=False):
         if series:
             return deepcopy(sonarr_data["episodes"])
-        return deepcopy(
-            next((item for item in sonarr_data["episodes"] if item["id"] == id_), {})
-        )
+        return deepcopy(next((item for item in sonarr_data["episodes"] if item["id"] == id_), {}))
 
     def update_episode(id_, payload):
         item = next(item for item in sonarr_data["episodes"] if item["id"] == id_)
@@ -617,9 +614,13 @@ def response(data, status=200):
     return result
 
 
-def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data):
+@pytest.mark.parametrize("put_status", [200, 202, 204, 403])
+def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data, put_status):
     calls = []
     episodes = deepcopy(sonarr_data["episodes"])
+    if put_status == 403:
+        for episode in episodes:
+            episode["monitored"] = False
 
     def request(session, method, url, **kwargs):
         calls.append((method, url, kwargs))
@@ -633,19 +634,17 @@ def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data):
             assert kwargs["params"] == {"seriesId": 5}
             return response(episodes)
 
-        if method == "GET" and "/episode/" in url:
-            episode_id = int(url.rsplit("/", 1)[1])
-            episode = next(item for item in episodes if item["id"] == episode_id)
-            return response(episode)
-
         if method == "GET" and url.endswith("/episodefile/10"):
             return response(sonarr_data["file"])
 
         if method == "PUT" and "/episode/" in url:
             episode_id = int(url.rsplit("/", 1)[1])
-            episode = next(item for item in episodes if item["id"] == episode_id)
-            episode.update(kwargs["json"])
-            return response(None, status=204)
+            assert kwargs["headers"]["X-Api-Key"] == "fixture-key"
+            assert kwargs["json"] == {"monitored": False}
+            if put_status != 403:
+                episode = next(item for item in episodes if item["id"] == episode_id)
+                episode.update(kwargs["json"])
+            return response({}, status=put_status)
 
         if method == "DELETE" and url.endswith("/episodefile/10"):
             return response(None, status=204)
@@ -659,8 +658,13 @@ def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data):
     plans, _ = attach_file_metadata(client, plans)
     results = execute_plans(client, plans, apply=True, revalidate=lambda p: True)
 
-    assert results[0]["status"] == "deleted"
     mutations = [(method, url) for method, url, _ in calls if method != "GET"]
+    if put_status == 403:
+        assert results[0]["status"] == "unconfirmed"
+        assert results[0]["phase"] == "unmonitor"
+        assert mutations == [("PUT", "https://sonarr.invalid/api/v3/episode/1")]
+        return
+    assert results[0]["status"] == "deleted"
     assert mutations == [
         ("PUT", "https://sonarr.invalid/api/v3/episode/1"),
         ("PUT", "https://sonarr.invalid/api/v3/episode/2"),
