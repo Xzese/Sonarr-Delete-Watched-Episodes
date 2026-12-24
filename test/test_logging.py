@@ -30,6 +30,7 @@ def test_activity_logs_actions_and_metadata_without_routine_retention(env, clien
     )
     routine = [
         "Plex series 99, episode 101 retained: genre policy.",
+        "Plex series 99, episode 101 retained: authorization policy.",
         "Plex series 99, episode 101 retained: unwatched, in progress or inside retention.",
         "Jellyfin series 99, episode 101 retained: ambiguous, protected, in progress or outside watch policy.",
         "Jellyfin series 99, episode 101 retained: missing user metadata.",

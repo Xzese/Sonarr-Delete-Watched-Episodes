@@ -54,6 +54,7 @@ def configure_logging(env):
 
 ROUTINE_RETENTION_REASONS = (
     "retained: genre policy.",
+    "retained: authorization policy.",
     "retained: unwatched, in progress or inside retention.",
     "retained: ambiguous, protected, in progress or outside watch policy.",
     "retained: missing user metadata.",

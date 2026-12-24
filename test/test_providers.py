@@ -86,38 +86,99 @@ def test_plex_opt_in_and_opt_out_genre_policy(env, plex_client):
     assert runner.discover_plex(env, 2) == {99: {101, 102}}
 
 
-def test_plex_sonarr_delete_tag_authorizes_show(env, plex_client):
+def test_plex_cli_tag_defaults_overrides_and_opt_out(env, client, plex_client, capsys):
     _, _, show, _ = plex_client
+    delete_genre = show.genres[0]
     show.genres = []
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}
-    ) == {99: {101, 102}}
+    series = client.get_series.return_value[0]
+    client.get_tag.return_value = [
+        {"id": 4, "label": "SDWE-Delete"},
+        {"id": 5, "label": "sdwe-keep"},
+        {"id": 6, "label": "delete"},
+        {"id": 7, "label": "keep"},
+    ]
 
+    def preview(tags):
+        series["tags"] = tags
+        assert runner.main(["--json"], env=env, client_factory=lambda *args: client) == 0
+        return json.loads(capsys.readouterr().out)["planned_files"]
 
-def test_plex_sonarr_keep_tag_overrides_delete_genre(env, plex_client):
-    _, _, show, _ = plex_client
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"keep"}}
-    ) == {}
-
-
-def test_plex_keep_genre_overrides_sonarr_delete_tag(env, plex_client):
-    _, _, show, _ = plex_client
-    show.genres.append(
-        type(show.genres[0])(show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show)
-    )
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}
-    ) == {}
-
-
-def test_plex_default_delete_still_respects_sonarr_keep(env, plex_client):
-    _, _, show, _ = plex_client
+    assert preview([6]) == 0
+    assert preview([4]) == 1
+    assert preview([4, 5]) == 0
+    show.genres = [delete_genre]
+    assert preview([5]) == 0
+    assert preview([7]) == 1
+    assert preview([999]) == 0
+    show.genres = [
+        type(delete_genre)(show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show)
+    ]
+    assert preview([4]) == 0
     show.genres = []
     env["DEFAULT_DELETE"] = "true"
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"keep"}}
-    ) == {}
+    assert preview([5]) == 0
+    assert preview([]) == 1
+    del series["tags"]
+    assert runner.main(["--json"], env=env, client_factory=lambda *args: client) == 0
+    assert json.loads(capsys.readouterr().out)["planned_files"] == 0
+    client.get_series.return_value.append({**series, "id": 6, "tags": [5]})
+    assert preview([4]) == 0
+    client.get_series.return_value.pop()
+    env.update(DEFAULT_DELETE="false", SONARR_DELETE_TAG=" Delete ", SONARR_KEEP_TAG="KEEP")
+    assert preview([6]) == 1
+    assert preview([6, 7]) == 0
+    env["USE_SONARR_TAGS"] = "false"
+    client.get_tag.side_effect = RuntimeError("Tag endpoint is unavailable")
+    assert preview([6]) == 0
+    show.genres = [delete_genre]
+    assert preview([7]) == 1
+    env["USE_SONARR_TAGS"] = "true"
+    assert preview([]) == 1
+    series["tags"] = [7]
+    assert runner.main(["--apply", "--json"], env=env, client_factory=lambda *args: client) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "stopped"
+    client.upd_episode.assert_not_called()
+    client.del_episode_file.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["assigned", "unknown", "renamed", "removed"])
+def test_plex_apply_rechecks_tags_at_last_series_lookup(env, client, plex_client, capsys, change):
+    _, _, show, _ = plex_client
+    show.genres = []
+    delete = {"id": 4, "label": "sdwe-delete"}
+    keep = {"id": 5, "label": "sdwe-keep"}
+    client.get_tag.return_value = [delete, keep]
+    series = {**client.get_series.return_value[0], "tags": [4]}
+    original_get = client.get_episode.side_effect
+    confirmed = False
+    read_after_confirmation = False
+
+    def get_episode(id_, series=False):
+        nonlocal confirmed
+        episodes = original_get(id_, series)
+        if series and all(item["monitored"] is False for item in episodes):
+            confirmed = True
+        return episodes
+
+    def get_series(**kwargs):
+        nonlocal read_after_confirmation
+        if not confirmed:
+            return [series]
+        if not read_after_confirmation:
+            read_after_confirmation = True
+            return [series]
+        if change == "renamed":
+            client.get_tag.return_value = [{"id": 4, "label": "sdwe-keep"}]
+            return [series]
+        return [{**series, "tags": {"assigned": [4, 5], "unknown": [4, 8], "removed": []}[change]}]
+
+    client.get_episode.side_effect = get_episode
+    client.get_series.side_effect = get_series
+    assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 1
+    result = json.loads(capsys.readouterr().out)["results"][0]
+    assert result["phase"] == "revalidation_before_delete"
+    assert result["unmonitor_calls_confirmed"] == 2
+    client.del_episode_file.assert_not_called()
 
 
 def test_plex_duplicate_episode_mapping_is_retained(env, plex_client):
@@ -146,53 +207,13 @@ def test_plex_ambiguous_guid_is_retained(env, plex_client):
     assert runner.discover_plex(env, 2) == {99: {102}}
 
 
-def test_sonarr_series_tags_maps_delete_and_keep_case_insensitively():
-    client = Mock()
-    client.get_tag.return_value = [
-        {"id": 4, "label": "Delete"},
-        {"id": 5, "label": "KEEP"},
-        {"id": 3, "label": "HD-1080p"},
-    ]
-    client.get_series.return_value = [
-        {"tvdbId": 99, "tags": [4, 5, 3]},
-        {"tvdbId": 100, "tags": [3]},
-    ]
-
-    assert runner.sonarr_series_tags(client) == {
-        99: {"delete", "keep"},
-        100: set(),
-    }
-
-
-def test_sonarr_series_tags_allows_missing_keep_tag():
-    client = Mock()
-    client.get_tag.return_value = [{"id": 4, "label": "Delete"}]
-    client.get_series.return_value = [{"tvdbId": 99, "tags": [4]}]
-
-    assert runner.sonarr_series_tags(client) == {99: {"delete"}}
-
-
-def test_sonarr_series_tags_excludes_duplicate_tvdb_ids():
-    client = Mock()
-    client.get_tag.return_value = [{"id": 4, "label": "Delete"}]
-    client.get_series.return_value = [
-        {"tvdbId": 99, "tags": [4]},
-        {"tvdbId": 99, "tags": []},
-        {"tvdbId": 100, "tags": [4]},
-    ]
-
-    assert runner.sonarr_series_tags(client) == {100: {"delete"}}
-
-
-def test_sonarr_series_tags_rejects_duplicate_tag_labels():
-    client = Mock()
-    client.get_tag.return_value = [
-        {"id": 4, "label": "Delete"},
-        {"id": 6, "label": "delete"},
-    ]
-
-    with pytest.raises(runner.CleanupError):
-        runner.sonarr_series_tags(client)
+@pytest.mark.parametrize("tag", [{"id": 4, "label": "other"}, {"id": 5, "label": "SDWE-KEEP"}])
+def test_ambiguous_sonarr_catalog_blocks_apply(env, client, plex_client, capsys, tag):
+    client.get_tag.return_value = [{"id": 4, "label": "sdwe-keep"}, tag]
+    client.get_series.return_value[0]["tags"] = [4]
+    assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 1
+    assert "ambiguous" in json.loads(capsys.readouterr().out)["reason"]
+    client.upd_episode.assert_not_called()
 
 
 def jellyfin_client(monkeypatch, data_by_user):

@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from uuid import UUID
@@ -16,21 +18,27 @@ from run_logging import configure_logging, log_report
 from sonarr_client import create_sonarr_client
 
 
+@dataclass(frozen=True)
+class SeriesTags:
+    series_id: int
+    assignments: frozenset[tuple[int, str]]
+
+
 class Eligibility(dict):
     """Eligible episode TVDB IDs by series, with read-only exclusion reasons."""
 
     def __init__(self):
         super().__init__()
         self.exclusions = []
+        self.requires_delete_tag = set()
+        self.tag_states: dict[int, SeriesTags] = {}
 
 
-def sonarr_series_tags(client):
-    """Return recognized Sonarr tag labels indexed by unique TVDB series ID."""
-    tags = client.get_tag()
+def sonarr_tag_labels(tags):
     if not isinstance(tags, list):
         raise CleanupError("Sonarr tag lookup must return a list.")
 
-    tag_ids = {}
+    labels, seen = {}, set()
     for tag in tags:
         if not isinstance(tag, dict) or not isinstance(tag.get("label"), str):
             raise CleanupError("Sonarr returned an invalid tag definition.")
@@ -40,50 +48,26 @@ def sonarr_series_tags(client):
             raise CleanupError("Sonarr returned an empty tag label.")
 
         tag_id = positive_id(tag.get("id"))
-        if label in tag_ids and tag_ids[label] != tag_id:
-            raise CleanupError("Sonarr returned ambiguous tag labels.")
+        if tag_id in labels or label in seen:
+            raise CleanupError("Sonarr returned ambiguous tag definitions.")
+        labels[tag_id] = label
+        seen.add(label)
+    return labels
 
-        tag_ids[label] = tag_id
 
-    recognized = {
-        label: tag_ids[label]
-        for label in ("delete", "keep")
-        if label in tag_ids
-    }
-
-    series_list = client.get_series()
-    if not isinstance(series_list, list):
-        raise CleanupError("Sonarr series lookup must return a list.")
-
-    result = {}
-    duplicates = set()
-
-    for series in series_list:
-        if not isinstance(series, dict) or series.get("tvdbId") in (None, ""):
-            continue
-
-        tvdb_id = positive_id(series["tvdbId"])
-        series_tags = series.get("tags", [])
-
-        if not isinstance(series_tags, list):
-            raise CleanupError("Sonarr series tags must be a list.")
-
-        assigned = {positive_id(tag_id) for tag_id in series_tags}
-        labels = {
-            label for label, tag_id in recognized.items()
-            if tag_id in assigned
-        }
-
-        if tvdb_id in result:
-            duplicates.add(tvdb_id)
-        else:
-            result[tvdb_id] = labels
-
-    for tvdb_id in duplicates:
-        result.pop(tvdb_id, None)
-
-    return result
-
+def sonarr_tag_policy(env):
+    setting = env.get("USE_SONARR_TAGS", "true").strip().lower()
+    if setting not in {"true", "false"}:
+        raise CleanupError("USE_SONARR_TAGS must be true or false.")
+    if setting == "false":
+        return None
+    delete = env.get("SONARR_DELETE_TAG", "sdwe-delete").strip().casefold()
+    keep = env.get("SONARR_KEEP_TAG", "sdwe-keep").strip().casefold()
+    if not delete or not keep or delete == keep:
+        raise CleanupError(
+            "SONARR_DELETE_TAG and SONARR_KEEP_TAG must be distinct, nonempty labels."
+        )
+    return delete, keep
 
 
 def require_env(env, name):
@@ -165,6 +149,8 @@ def validate_config(env):
         raise CleanupError("DEFAULT_DELETE must be true or false.")
     elif not env.get("PLEX_LIBRARY", "TV Shows").strip():
         raise CleanupError("PLEX_LIBRARY cannot be empty.")
+    else:
+        sonarr_tag_policy(env)
 
 
 def get_last_played_timestamp(user_data):
@@ -206,7 +192,7 @@ def _tvdb(guids):
     return identifiers.pop() if len(identifiers) == 1 else None
 
 
-def discover_plex(env, days, sonarr_tags=None):
+def discover_plex(env, days, *, check_tags=False):
     watch_policy(env, "plex")
     delete_default = env.get("DEFAULT_DELETE", "false").lower()
     if delete_default not in {"true", "false"}:
@@ -237,28 +223,14 @@ def discover_plex(env, days, sonarr_tags=None):
             duplicates.add(key)
         seen.add(key)
         genres = {genre.tag for genre in show.genres}
-        tags = (sonarr_tags or {}).get(series_id, set())
-
-        plex_keep = "Keep" in genres
-        sonarr_keep = "keep" in tags
-        plex_delete = "Delete" in genres
-        sonarr_delete = "delete" in tags
-
-        if (
-            plex_keep
-            or sonarr_keep
-            or (
-                delete_default == "false"
-                and not plex_delete
-                and not sonarr_delete
-            )
-        ):
+        needs_delete = delete_default == "false" and "Delete" not in genres
+        if "Keep" in genres or (needs_delete and not check_tags):
             eligible.exclusions.append(
-                f"Series {series_id}, episode {episode_id} retained: "
-                "authorization policy."
+                f"Plex series {series_id}, episode {episode_id} retained: genre policy."
             )
             continue
-
+        if needs_delete:
+            eligible.requires_delete_tag.add(series_id)
         try:
             raw = episode._data.attrib.get("lastViewedAt")
             played = datetime.fromtimestamp(positive_id(raw), timezone.utc)
@@ -506,21 +478,53 @@ def discover_jellyfin(env, days, *, sonarr_client=None):
     return combined
 
 
-def discover_eligible(env, *, sonarr_client=None):
+def discover_eligible(env, *, sonarr_client=None, target_tvdb=None):
     days = retention_days(env)
     service = env.get("MEDIA_SERVICE", "plex").lower()
     if service == "plex":
+        policy = sonarr_tag_policy(env)
+        if policy is None:
+            return discover_plex(env, days)
         if sonarr_client is None:
-            raise CleanupError("Sonarr client is required for Plex discovery.")
-        return discover_plex(
-            env, days, sonarr_tags=sonarr_series_tags(sonarr_client)
-        )
+            raise CleanupError("Sonarr client required to verify Plex tag policy.")
+        eligible = discover_plex(env, days, check_tags=True)
+        catalog = None
+        for series_id in list(eligible):
+            if target_tvdb is not None and series_id != target_tvdb:
+                del eligible[series_id]
+                continue
+            if not eligible[series_id]:
+                continue
+            match = sonarr_series(sonarr_client, series_id)
+            if match is None:
+                eligible.exclusions.append(f"Series {series_id} skipped: no unique Sonarr match.")
+                del eligible[series_id]
+                continue
+            if match.get("tags") and catalog is None:
+                catalog = sonarr_tag_labels(sonarr_client.get_tag())
+            state = series_tag_state(match, catalog)
+            if state is None:
+                eligible.exclusions.append(f"Series {series_id} retained: incomplete Sonarr tags.")
+                del eligible[series_id]
+                continue
+            delete, keep = policy
+            labels = {label for _, label in state.assignments}
+            if keep in labels or (
+                series_id in eligible.requires_delete_tag and delete not in labels
+            ):
+                eligible.exclusions.append(
+                    f"Plex series {series_id} retained: authorization policy."
+                )
+                del eligible[series_id]
+                continue
+            eligible.tag_states[series_id] = state
+        return eligible
     if service == "jellyfin":
         return discover_jellyfin(env, days, sonarr_client=sonarr_client)
     raise CleanupError("MEDIA_SERVICE must be plex or jellyfin.")
 
 
-def sonarr_match(client, tvdb_id):
+def sonarr_series(client, tvdb_id):
     matches = client.get_series(id_=positive_id(tvdb_id), tvdb=True)
     if not isinstance(matches, list):
         raise CleanupError("Sonarr TVDB lookup must return a list.")
@@ -529,6 +533,34 @@ def sonarr_match(client, tvdb_id):
     match = matches[0]
     if positive_id(match.get("tvdbId")) != tvdb_id:
         raise CleanupError("Sonarr returned a different series TVDB identifier.")
+    return match
+
+
+def series_tag_state(series, catalog):
+    """Bind the current series to its assigned tag IDs and resolved labels."""
+    tags = series.get("tags")
+    if not isinstance(tags, list):
+        return None
+    try:
+        assigned = frozenset(positive_id(tag) for tag in tags)
+    except CleanupError:
+        return None
+    labels = catalog or {}
+    if not assigned.issubset(labels):
+        return None
+    return SeriesTags(
+        positive_id(series.get("id")), frozenset((tag, labels[tag]) for tag in assigned)
+    )
+
+
+def sonarr_match(client, tvdb_id, expected_tags=None):
+    match = sonarr_series(client, tvdb_id)
+    if match is None:
+        return None
+    if expected_tags is not None:
+        catalog = sonarr_tag_labels(client.get_tag()) if match.get("tags") else None
+        if series_tag_state(match, catalog) != expected_tags:
+            return None
     return positive_id(match.get("id"))
 
 
@@ -599,18 +631,22 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
         client = (client_factory or create_sonarr_client)(
             require_url(env, "SONARR_URL"), require_env(env, "SONARR_KEY")
         )
-        if discover is None:
 
-            def discover(env):
-                return discover_eligible(env, sonarr_client=client)
+        def discover_current(target_tvdb=None):
+            if discover is not None:
+                return discover(env)
+            return discover_eligible(env, sonarr_client=client, target_tvdb=target_tvdb)
 
-        eligible = discover(env)
+        eligible = discover_current()
         plans, exclusions, series_tvdb = [], list(getattr(eligible, "exclusions", [])), {}
         for tvdb_id, episode_ids in sorted(eligible.items()):
             tvdb_id = positive_id(tvdb_id)
             if not episode_ids:
                 continue
-            series_id = sonarr_match(client, tvdb_id)
+            tag_state = getattr(eligible, "tag_states", {}).get(tvdb_id)
+            series_id = (
+                tag_state.series_id if tag_state is not None else sonarr_match(client, tvdb_id)
+            )
             if series_id is None:
                 exclusions.append(f"Series {tvdb_id} skipped: no unique Sonarr match.")
                 continue
@@ -623,11 +659,13 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             exclusions.extend(reasons + file_reasons)
 
         def revalidate(plan):
-            fresh = discover(env)
             tvdb_id = series_tvdb[plan.series_id]
+            fresh = discover_current(tvdb_id)
+            expected_tags = getattr(eligible, "tag_states", {}).get(tvdb_id)
             return (
                 all(tvdb in fresh.get(tvdb_id, set()) for _, tvdb in plan.episodes)
-                and sonarr_match(client, tvdb_id) == plan.series_id
+                and getattr(fresh, "tag_states", {}).get(tvdb_id) == expected_tags
+                and sonarr_match(client, tvdb_id, expected_tags) == plan.series_id
             )
 
         results = execute_plans(
