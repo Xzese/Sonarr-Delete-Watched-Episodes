@@ -86,6 +86,101 @@ def test_plex_opt_in_and_opt_out_genre_policy(env, plex_client):
     assert runner.discover_plex(env, 2) == {99: {101, 102}}
 
 
+def test_plex_cli_tag_defaults_overrides_and_opt_out(env, client, plex_client, capsys):
+    _, _, show, _ = plex_client
+    delete_genre = show.genres[0]
+    show.genres = []
+    series = client.get_series.return_value[0]
+    client.get_tag.return_value = [
+        {"id": 4, "label": "SDWE-Delete"},
+        {"id": 5, "label": "sdwe-keep"},
+        {"id": 6, "label": "delete"},
+        {"id": 7, "label": "keep"},
+    ]
+
+    def preview(tags):
+        series["tags"] = tags
+        assert runner.main(["--json"], env=env, client_factory=lambda *args: client) == 0
+        return json.loads(capsys.readouterr().out)["planned_files"]
+
+    assert preview([6]) == 0
+    assert preview([4]) == 1
+    assert preview([4, 5]) == 0
+    show.genres = [delete_genre]
+    assert preview([5]) == 0
+    assert preview([7]) == 1
+    assert preview([999]) == 0
+    show.genres = [
+        type(delete_genre)(show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show)
+    ]
+    assert preview([4]) == 0
+    show.genres = []
+    env["DEFAULT_DELETE"] = "true"
+    assert preview([5]) == 0
+    assert preview([]) == 1
+    del series["tags"]
+    assert runner.main(["--json"], env=env, client_factory=lambda *args: client) == 0
+    assert json.loads(capsys.readouterr().out)["planned_files"] == 0
+    client.get_series.return_value.append({**series, "id": 6, "tags": [5]})
+    assert preview([4]) == 0
+    client.get_series.return_value.pop()
+    env.update(DEFAULT_DELETE="false", SONARR_DELETE_TAG=" Delete ", SONARR_KEEP_TAG="KEEP")
+    assert preview([6]) == 1
+    assert preview([6, 7]) == 0
+    env["USE_SONARR_TAGS"] = "false"
+    client.get_tag.side_effect = RuntimeError("Tag endpoint is unavailable")
+    assert preview([6]) == 0
+    show.genres = [delete_genre]
+    assert preview([7]) == 1
+    env["USE_SONARR_TAGS"] = "true"
+    assert preview([]) == 1
+    series["tags"] = [7]
+    assert runner.main(["--apply", "--json"], env=env, client_factory=lambda *args: client) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "stopped"
+    client.upd_episode.assert_not_called()
+    client.del_episode_file.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["assigned", "unknown", "renamed", "removed"])
+def test_plex_apply_rechecks_tags_at_last_series_lookup(env, client, plex_client, capsys, change):
+    _, _, show, _ = plex_client
+    show.genres = []
+    delete = {"id": 4, "label": "sdwe-delete"}
+    keep = {"id": 5, "label": "sdwe-keep"}
+    client.get_tag.return_value = [delete, keep]
+    series = {**client.get_series.return_value[0], "tags": [4]}
+    original_get = client.get_episode.side_effect
+    confirmed = False
+    read_after_confirmation = False
+
+    def get_episode(id_, series=False):
+        nonlocal confirmed
+        episodes = original_get(id_, series)
+        if series and all(item["monitored"] is False for item in episodes):
+            confirmed = True
+        return episodes
+
+    def get_series(**kwargs):
+        nonlocal read_after_confirmation
+        if not confirmed:
+            return [series]
+        if not read_after_confirmation:
+            read_after_confirmation = True
+            return [series]
+        if change == "renamed":
+            client.get_tag.return_value = [{"id": 4, "label": "sdwe-keep"}]
+            return [series]
+        return [{**series, "tags": {"assigned": [4, 5], "unknown": [4, 8], "removed": []}[change]}]
+
+    client.get_episode.side_effect = get_episode
+    client.get_series.side_effect = get_series
+    assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 1
+    result = json.loads(capsys.readouterr().out)["results"][0]
+    assert result["phase"] == "revalidation_before_delete"
+    assert result["unmonitor_calls_confirmed"] == 2
+    client.del_episode_file.assert_not_called()
+
+
 def test_plex_duplicate_episode_mapping_is_retained(env, plex_client):
     server, episodes, _, _ = plex_client
     server.library.section.return_value.search.return_value += [episodes[0]]
@@ -112,6 +207,15 @@ def test_plex_ambiguous_guid_is_retained(env, plex_client):
     assert runner.discover_plex(env, 2) == {99: {102}}
 
 
+@pytest.mark.parametrize("tag", [{"id": 4, "label": "other"}, {"id": 5, "label": "SDWE-KEEP"}])
+def test_ambiguous_sonarr_catalog_blocks_apply(env, client, plex_client, capsys, tag):
+    client.get_tag.return_value = [{"id": 4, "label": "sdwe-keep"}, tag]
+    client.get_series.return_value[0]["tags"] = [4]
+    assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 1
+    assert "ambiguous" in json.loads(capsys.readouterr().out)["reason"]
+    client.upd_episode.assert_not_called()
+
+
 def jellyfin_client(monkeypatch, data_by_user):
     client = Mock()
     client.config.data = {"auth.server": "https://jellyfin.invalid"}
@@ -134,6 +238,7 @@ def fallback_library(env, client, sonarr_data, jellyfin_data, monkeypatch):
     show["ProviderIds"]["Imdb"] = "tt1234567"
     series = sonarr_data["series"][0]
     series.update(path="/sonarr/Fixture", imdbId="tt1234567")
+    client.get_series.side_effect = lambda **kwargs: deepcopy(sonarr_data["series"])
     files = []
     for number, (episode, sonarr_episode) in enumerate(
         zip(jellyfin_data["episodes"]["Items"], sonarr_data["episodes"]), 1
@@ -156,9 +261,21 @@ def fallback_library(env, client, sonarr_data, jellyfin_data, monkeypatch):
                 "relativePath": relative,
             }
         )
-    jellyfin_data["episodes"]["Items"][0]["ProviderIds"].pop("Tvdb")
-    client.get_series.side_effect = lambda **kwargs: deepcopy(sonarr_data["series"])
-    client.get_episode.side_effect = lambda **kwargs: deepcopy(sonarr_data["episodes"])
+
+    jellyfin_data["episodes"]["Items"][0]["ProviderIds"].pop("Tvdb", None)
+
+    def get_episode(id_, series=False):
+        if series:
+            return deepcopy(sonarr_data["episodes"])
+        return deepcopy(next((item for item in sonarr_data["episodes"] if item["id"] == id_), {}))
+
+    def update_episode(id_, payload):
+        item = next(item for item in sonarr_data["episodes"] if item["id"] == id_)
+        item.update(payload)
+        return {"id": id_, **payload}
+
+    client.get_episode.side_effect = get_episode
+    client.upd_episode.side_effect = update_episode
     client.get_episode_file.side_effect = lambda id_, series=False: (
         deepcopy(files) if series else deepcopy(next(f for f in files if f["id"] == id_))
     )
@@ -300,13 +417,16 @@ def test_jellyfin_fallback_revalidates_file_evidence_before_each_mutation(
             return result
 
         client.get_episode_file.side_effect = get_file
+
     else:
+        original_update = client.upd_episode.side_effect
 
         def update(id_, payload):
             episode["MediaSources"][0]["Size"] += 1
-            return {"id": id_, **payload}
+            return original_update(id_, payload)
 
         client.upd_episode.side_effect = update
+
     assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["results"][0]["status"] == (
@@ -445,11 +565,28 @@ def test_jellyfin_all_selected_requires_every_user(env, jellyfin_data, monkeypat
     assert runner.discover_jellyfin(env, 2) == {99: {102}}
 
 
-def test_jellyfin_all_selected_happy_path(env, jellyfin_data, monkeypatch):
+def test_jellyfin_all_selected_refreshes_earlier_users_on_retry(env, jellyfin_data, monkeypatch):
     env.pop("JELLYFIN_USER_ID")
     env.update(WATCH_POLICY="all-selected", JELLYFIN_USER_IDS=f"{'a' * 32},{'b' * 32}")
-    jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data, "b" * 32: jellyfin_data})
+    first = deepcopy(jellyfin_data)
+    client = jellyfin_client(monkeypatch, {"a" * 32: first, "b" * 32: jellyfin_data})
     assert runner.discover_jellyfin(env, 2) == {99: {101, 102}}
+
+    # The first user protects an episode while the second user's library changes.
+    get = client.jellyfin._get.side_effect
+
+    def updated_library(path, params):
+        page = get(path, params)
+        if path == f"Users/{'b' * 32}/Items" and params["IncludeItemTypes"] == "Episode":
+            if params["StartIndex"] == "1":
+                first["episodes"]["Items"][0]["UserData"]["IsFavorite"] = True
+                client.jellyfin._get.side_effect = get
+                return {"StartIndex": 1, "TotalRecordCount": 1, "Items": []}
+            page["Items"] = page["Items"][:1]
+        return page
+
+    client.jellyfin._get.side_effect = updated_library
+    assert runner.discover_jellyfin(env, 2) == {99: {102}}
 
 
 @pytest.mark.parametrize(
@@ -466,6 +603,37 @@ def test_invalid_jellyfin_user_policy(env, users, policy):
     env.update(JELLYFIN_USER_IDS=users, WATCH_POLICY=policy)
     with pytest.raises(ValueError):
         runner.jellyfin_users(env)
+
+
+@pytest.mark.parametrize("outcome", ["stable", "favorite", "unstable"])
+def test_jellyfin_count_change_after_unmonitor(
+    env, client, jellyfin_data, monkeypatch, capsys, outcome
+):
+    env["MEDIA_SERVICE"] = "jellyfin"
+    jelly = jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
+    series = jellyfin_data["series"]
+    episodes = jellyfin_data["episodes"]
+    first = dict(episodes, Items=episodes["Items"][:1])
+    changed = dict(episodes, Items=episodes["Items"][1:], StartIndex=1, TotalRecordCount=3)
+    refreshed = deepcopy(series)
+    refreshed["Items"][0]["UserData"]["IsFavorite"] = outcome == "favorite"
+    # Initial plan, pre-unmonitor check, then a changing library before deletion.
+    jelly.jellyfin._get.side_effect = (
+        [series, episodes] * 2
+        + [series, first, changed] * (3 if outcome == "unstable" else 2)
+        + [refreshed, episodes]
+    )
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    rc = runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client)
+    result = json.loads(capsys.readouterr().out)["results"][0]
+    assert [call.args[0] for call in client.upd_episode.call_args_list] == [1, 2]
+    if outcome == "stable":
+        assert rc == 0 and result["status"] == "deleted"
+        client.del_episode_file.assert_called_once_with(10)
+    else:
+        assert rc == 1 and result["phase"] == "revalidation_before_delete"
+        assert ("count changed" if outcome == "unstable" else "eligibility") in result["reason"]
+        client.del_episode_file.assert_not_called()
 
 
 def test_jellyfin_pagination_uses_actual_page_length():
@@ -515,24 +683,41 @@ def response(data, status=200):
     return result
 
 
-def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data):
+@pytest.mark.parametrize("put_status", [200, 202, 204, 403])
+def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data, put_status):
     calls = []
+    episodes = deepcopy(sonarr_data["episodes"])
+    if put_status == 403:
+        for episode in episodes:
+            episode["monitored"] = False
 
     def request(session, method, url, **kwargs):
         calls.append((method, url, kwargs))
         assert kwargs["timeout"] == (5, 30)
         assert kwargs["allow_redirects"] is False
+
         if "series?tvdbId=99" in url:
             return response(sonarr_data["series"])
+
         if method == "GET" and url.endswith("/episode"):
             assert kwargs["params"] == {"seriesId": 5}
-            return response(sonarr_data["episodes"])
+            return response(episodes)
+
         if method == "GET" and url.endswith("/episodefile/10"):
             return response(sonarr_data["file"])
+
         if method == "PUT" and "/episode/" in url:
-            return response({"id": int(url.rsplit("/", 1)[1]), **kwargs["json"]})
+            episode_id = int(url.rsplit("/", 1)[1])
+            assert kwargs["headers"]["X-Api-Key"] == "fixture-key"
+            assert kwargs["json"] == {"monitored": False}
+            if put_status != 403:
+                episode = next(item for item in episodes if item["id"] == episode_id)
+                episode.update(kwargs["json"])
+            return response({}, status=put_status)
+
         if method == "DELETE" and url.endswith("/episodefile/10"):
             return response(None, status=204)
+
         raise AssertionError(f"Unexpected HTTP call: {method} {url}")
 
     monkeypatch.setattr(requests.Session, "request", request)
@@ -541,8 +726,14 @@ def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data):
     plans, _ = plan_series(5, client.get_episode(5, series=True), {101, 102})
     plans, _ = attach_file_metadata(client, plans)
     results = execute_plans(client, plans, apply=True, revalidate=lambda p: True)
-    assert results[0]["status"] == "deleted"
+
     mutations = [(method, url) for method, url, _ in calls if method != "GET"]
+    if put_status == 403:
+        assert results[0]["status"] == "unconfirmed"
+        assert results[0]["phase"] == "unmonitor"
+        assert mutations == [("PUT", "https://sonarr.invalid/api/v3/episode/1")]
+        return
+    assert results[0]["status"] == "deleted"
     assert mutations == [
         ("PUT", "https://sonarr.invalid/api/v3/episode/1"),
         ("PUT", "https://sonarr.invalid/api/v3/episode/2"),

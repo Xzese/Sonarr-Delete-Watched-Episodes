@@ -13,12 +13,25 @@ def large_plan(client, sonarr_data):
         {**sonarr_data["episodes"][0], "id": i + 1, "tvdbId": 101 + i, "episodeFileId": 10 + i}
         for i in range(11)
     ]
-    client.get_episode.return_value = episodes
+
+    def get_episode(id_, series=False):
+        if series:
+            return [dict(item) for item in episodes]
+        return dict(next((item for item in episodes if item["id"] == id_), {}))
+
+    def update_episode(id_, payload):
+        item = next(item for item in episodes if item["id"] == id_)
+        item.update(payload)
+        return {"id": id_, **payload}
+
+    client.get_episode.side_effect = get_episode
+    client.upd_episode.side_effect = update_episode
     client.get_episode_file.side_effect = lambda file_id: {
         **sonarr_data["file"],
         "id": file_id,
         "path": f"/tv/episode-{file_id}.mkv",
     }
+
     plans, _ = plan_series(5, episodes, set(range(101, 112)))
     return attach_file_metadata(client, plans)[0]
 
