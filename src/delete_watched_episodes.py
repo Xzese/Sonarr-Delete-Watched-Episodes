@@ -566,7 +566,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
         help="Maximum bytes in one apply run (MAX_BYTES or 10 GB). 0 disables this limit.",
     )
     args = parser.parse_args(argv)
-    mode = "apply" if args.apply else "preview"
+    mode = "preview"
     client = None
     logger, log_handler = None, None
 
@@ -583,6 +583,13 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             env = os.environ
         env = dict(env)
         logger, log_handler = configure_logging(env)
+        dry_run = env.get("DRY_RUN", "false").strip().lower()
+        if dry_run not in {"true", "false"}:
+            raise CleanupError("DRY_RUN must be true or false.")
+        if args.apply and dry_run == "false":
+            mode = "apply"
+        elif args.apply:
+            logger.info("DRY_RUN=true overrides --apply. No changes will be made.")
         logger.info("Cleanup %s started.", mode)
         if not args.json:
             print(f"[INFO] Cleanup {mode} started.")
@@ -626,7 +633,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
         results = execute_plans(
             client,
             plans,
-            apply=args.apply,
+            apply=mode == "apply",
             max_files=max_files,
             max_bytes=max_bytes,
             revalidate=revalidate,

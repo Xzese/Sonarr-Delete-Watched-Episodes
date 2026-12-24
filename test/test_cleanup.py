@@ -229,12 +229,13 @@ def test_jellyfin_requires_explicit_user_before_client_import():
         discover_jellyfin({}, 2)
 
 
-def test_cli_defaults_to_preview(capsys, env, client):
+@pytest.mark.parametrize("args", [[], ["--apply"]])
+def test_cli_defaults_to_preview(capsys, env, client, args):
+    if args:
+        env["DRY_RUN"] = "true"
     assert (
         main(
-            [
-                "--json",
-            ],
+            ["--json", *args],
             env=env,
             discover=lambda env: {99: {101, 102}},
             client_factory=lambda *args: client,
