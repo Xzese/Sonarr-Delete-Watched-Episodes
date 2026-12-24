@@ -1,0 +1,44 @@
+name: sdwe-lab
+services:
+  sonarr:
+    image: linuxserver/sonarr@sha256:cc6192b35a9e29b784f7ea5f5d0aed048efbecc31289283c502814c51cb56ec7
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+    volumes:
+      - sonarr:/config
+      - media:/tv
+  plex:
+    image: linuxserver/plex@sha256:67a0607a3f48c68bc88d6be7973b23cda4ee83abea72b62e9a234c9e14d6b0df
+    environment:
+      VERSION: docker
+    volumes:
+      - plex:/config
+      - media:/tv:ro
+  jellyfin:
+    image: jellyfin/jellyfin:10.10.7@sha256:7ae36aab93ef9b6aaff02b37f8bb23df84bb2d7a3f6054ec8fc466072a648ce2
+    volumes:
+      - jellyfin:/config
+      - media:/tv:ro
+  fixture:
+    image: jellyfin/jellyfin:10.10.7@sha256:7ae36aab93ef9b6aaff02b37f8bb23df84bb2d7a3f6054ec8fc466072a648ce2
+    entrypoint: ["/bin/sh", "/lab/media.sh"]
+    volumes:
+      - media:/tv
+      - .:/lab:ro
+  runner:
+    network_mode: service:plex
+    build: ../..
+    entrypoint: ["python", "-u", "/lab/check.py"]
+    volumes:
+      - .:/lab:ro
+      - sonarr:/sonarr
+      - media:/tv:ro
+networks:
+  default:
+    internal: true
+volumes:
+  media:
+  sonarr:
+  plex:
+  jellyfin:
