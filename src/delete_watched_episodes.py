@@ -256,6 +256,10 @@ def discover_plex(env, days, *, check_tags=False):
     return eligible
 
 
+class JellyfinCountChanged(CleanupError):
+    """A library update invalidated the current discovery."""
+
+
 def jellyfin_items(client, user_id, params):
     """Bounded pagination: stable counts, valid offsets and unique item IDs."""
     offset, expected_total, seen = 0, None, set()
@@ -283,7 +287,7 @@ def jellyfin_items(client, user_id, params):
         ):
             raise CleanupError("Invalid Jellyfin page.")
         if expected_total is not None and total != expected_total:
-            raise CleanupError("Jellyfin item count changed during pagination.")
+            raise JellyfinCountChanged("Jellyfin item count changed during pagination.")
         expected_total = total
         if (
             page.get("StartIndex", offset) != offset
@@ -462,19 +466,29 @@ def discover_jellyfin(env, days, *, sonarr_client=None):
     if not client.config.data.get("auth.server"):
         raise CleanupError("Jellyfin authentication failed.")
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    combined = None
-    fallback = JellyfinMatcher(sonarr_client) if sonarr_client is not None else None
     try:
-        for user_id in users:
-            selected = _jellyfin_user_eligibility(client, user_id, cutoff, fallback)
-            if combined is None:
-                combined = selected
-            else:
-                combined.exclusions.extend(selected.exclusions)
-                for series_id in combined:
-                    combined[series_id].intersection_update(selected.get(series_id, set()))
+        for delay in (1, 2):
+            try:
+                return _jellyfin_snapshot(client, users, cutoff, sonarr_client)
+            except JellyfinCountChanged:
+                time.sleep(delay)
+        return _jellyfin_snapshot(client, users, cutoff, sonarr_client)
     finally:
         client.http.stop_session()
+
+
+def _jellyfin_snapshot(client, users, cutoff, sonarr_client):
+    # Discard every user's results and cached Sonarr mappings on a retry.
+    combined = None
+    fallback = JellyfinMatcher(sonarr_client) if sonarr_client is not None else None
+    for user_id in users:
+        selected = _jellyfin_user_eligibility(client, user_id, cutoff, fallback)
+        if combined is None:
+            combined = selected
+        else:
+            combined.exclusions.extend(selected.exclusions)
+            for series_id in combined:
+                combined[series_id].intersection_update(selected.get(series_id, set()))
     return combined
 
 

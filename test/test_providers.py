@@ -565,11 +565,28 @@ def test_jellyfin_all_selected_requires_every_user(env, jellyfin_data, monkeypat
     assert runner.discover_jellyfin(env, 2) == {99: {102}}
 
 
-def test_jellyfin_all_selected_happy_path(env, jellyfin_data, monkeypatch):
+def test_jellyfin_all_selected_refreshes_earlier_users_on_retry(env, jellyfin_data, monkeypatch):
     env.pop("JELLYFIN_USER_ID")
     env.update(WATCH_POLICY="all-selected", JELLYFIN_USER_IDS=f"{'a' * 32},{'b' * 32}")
-    jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data, "b" * 32: jellyfin_data})
+    first = deepcopy(jellyfin_data)
+    client = jellyfin_client(monkeypatch, {"a" * 32: first, "b" * 32: jellyfin_data})
     assert runner.discover_jellyfin(env, 2) == {99: {101, 102}}
+
+    # The first user protects an episode while the second user's library changes.
+    get = client.jellyfin._get.side_effect
+
+    def updated_library(path, params):
+        page = get(path, params)
+        if path == f"Users/{'b' * 32}/Items" and params["IncludeItemTypes"] == "Episode":
+            if params["StartIndex"] == "1":
+                first["episodes"]["Items"][0]["UserData"]["IsFavorite"] = True
+                client.jellyfin._get.side_effect = get
+                return {"StartIndex": 1, "TotalRecordCount": 1, "Items": []}
+            page["Items"] = page["Items"][:1]
+        return page
+
+    client.jellyfin._get.side_effect = updated_library
+    assert runner.discover_jellyfin(env, 2) == {99: {102}}
 
 
 @pytest.mark.parametrize(
@@ -586,6 +603,37 @@ def test_invalid_jellyfin_user_policy(env, users, policy):
     env.update(JELLYFIN_USER_IDS=users, WATCH_POLICY=policy)
     with pytest.raises(ValueError):
         runner.jellyfin_users(env)
+
+
+@pytest.mark.parametrize("outcome", ["stable", "favorite", "unstable"])
+def test_jellyfin_count_change_after_unmonitor(
+    env, client, jellyfin_data, monkeypatch, capsys, outcome
+):
+    env["MEDIA_SERVICE"] = "jellyfin"
+    jelly = jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
+    series = jellyfin_data["series"]
+    episodes = jellyfin_data["episodes"]
+    first = dict(episodes, Items=episodes["Items"][:1])
+    changed = dict(episodes, Items=episodes["Items"][1:], StartIndex=1, TotalRecordCount=3)
+    refreshed = deepcopy(series)
+    refreshed["Items"][0]["UserData"]["IsFavorite"] = outcome == "favorite"
+    # Initial plan, pre-unmonitor check, then a changing library before deletion.
+    jelly.jellyfin._get.side_effect = (
+        [series, episodes] * 2
+        + [series, first, changed] * (3 if outcome == "unstable" else 2)
+        + [refreshed, episodes]
+    )
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    rc = runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client)
+    result = json.loads(capsys.readouterr().out)["results"][0]
+    assert [call.args[0] for call in client.upd_episode.call_args_list] == [1, 2]
+    if outcome == "stable":
+        assert rc == 0 and result["status"] == "deleted"
+        client.del_episode_file.assert_called_once_with(10)
+    else:
+        assert rc == 1 and result["phase"] == "revalidation_before_delete"
+        assert ("count changed" if outcome == "unstable" else "eligibility") in result["reason"]
+        client.del_episode_file.assert_not_called()
 
 
 def test_jellyfin_pagination_uses_actual_page_length():
