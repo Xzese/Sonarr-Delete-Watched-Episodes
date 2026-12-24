@@ -4,6 +4,8 @@ Build a file-level cleanup plan from Plex or Jellyfin watch evidence. The defaul
 
 ## Setup and preview
 
+Set `DRY_RUN=true` in the job environment or its `.env` file to force a preview even with `--apply`. An existing process environment variable takes precedence over the file. If unset or false, deletion still requires `--apply`. Other values stop the run.
+
 Use Python 3.11 or later:
 
 ```sh
@@ -30,9 +32,31 @@ The default output is a readable activity log: metadata problems, proposed or co
 
 For Jellyfin, set exactly one of `JELLYFIN_USER_ID` or comma-separated `JELLYFIN_USER_IDS`. IDs must be UUIDs; duplicate IDs are rejected. The runner never picks the first user or automatically discovers the users whose state should count. Include every relevant user when using `all-selected`; users outside that list are not checked.
 
-Plex uses `PLEX_LIBRARY` (default: `TV Shows`). A show is authorized for deletion if it has either the Plex `Delete` genre or the Sonarr `Delete` tag. The Sonarr tag names `Delete` and `Keep` are reserved and matched case-insensitively; other Sonarr tags are ignored. A Plex `Keep` genre or Sonarr `Keep` tag always overrides deletion authorization. With `DEFAULT_DELETE=false`, a show must have an explicit `Delete` genre or tag. With `DEFAULT_DELETE=true`, all shows qualify by default unless protected by `Keep`. Sonarr tags are associated using series TVDB IDs; duplicate or ambiguous TVDB mappings do not authorize deletion. Episode playback state is evaluated locally rather than relying on show-level filters.
+### Plex and Sonarr tags
 
-Jellyfin requires explicit `IsFavorite=false` on both the series and episode, `Played=true`, a timezone-aware played timestamp, and a zero playback position. Missing metadata is conservative. Paging requires consistent counts, offsets and unique item IDs; inconsistent responses stop the run. Favourite protection applies to every selected user.
+Plex uses `PLEX_LIBRARY` (default `TV Shows`). Existing configurations use these defaults automatically.
+
+```dotenv
+DEFAULT_DELETE=false
+USE_SONARR_TAGS=true
+SONARR_DELETE_TAG=sdwe-delete
+SONARR_KEEP_TAG=sdwe-keep
+```
+
+- The Plex `Keep` genre or the Sonarr `sdwe-keep` tag protects a show, even if it also has a deletion tag or genre.
+- With `DEFAULT_DELETE=false`, a show needs the Plex `Delete` genre or the Sonarr `sdwe-delete` tag. With `DEFAULT_DELETE=true`, all unprotected shows qualify.
+- Set `USE_SONARR_TAGS=false` to use the original Plex genre rules and skip all tag checks. Jellyfin always uses its own policy.
+- Set `SONARR_DELETE_TAG` and `SONARR_KEEP_TAG` to change the labels. Use distinct, nonempty names. Matching ignores case and surrounding spaces. Ordinary Sonarr tags named `delete` and `keep` have no effect unless you select them.
+
+Before upgrading a job that uses `--apply`, check for existing tags with the configured names. Run a preview with the same settings. The runner now accepts Sonarr HTTP 202 and 204 responses for unmonitoring and checks the resulting state. A job that previously stopped at that step can now delete files.
+
+The runner checks tag assignments on the unique Sonarr series matched by TVDB ID. An empty tag list requires no tag catalog request. Missing assignments, unknown tag IDs, or ambiguous series matches retain the affected series. An unavailable or ambiguous tag catalog stops the run when the runner needs it. A change to the selected series or its assigned tags during revalidation stops the apply. Watch state, retention, file membership and deletion limits still apply.
+
+### Jellyfin
+
+Jellyfin requires explicit `IsFavorite=false` on both the series and episode, `Played=true`, a timezone-aware played timestamp, and a zero playback position. Missing metadata is conservative. Favourite protection applies to every selected user.
+
+If the item count changes between pages, cleanup discards the partial results and reads all selected users again. It retries twice, after one and two seconds. A third count change stops cleanup. Invalid offsets, duplicate IDs and malformed pages stop cleanup immediately. These retries never repeat a Sonarr write. If the final check fails after unmonitoring, the file remains on disk and its episodes can remain unmonitored.
 
 When Jellyfin lacks a series or episode TVDB ID, the runner can borrow the episode TVDB ID from Sonarr after watch checks pass. It requires a unique Sonarr series match by series TVDB ID, or by IMDb ID when the series TVDB ID is missing. A present episode TVDB ID must agree with Sonarr; identifiers are not overwritten. Episode titles, air dates and TMDB IDs are not used to guess matches.
 
@@ -69,7 +93,7 @@ Each physical file is planned once. Every episode in that file must qualify. Inc
 
 Before unmonitoring, and again before deletion, the runner refreshes media watch eligibility, the Sonarr series mapping, every episode's file membership and the file fingerprint. Changed or unavailable evidence stops further operations. Full media discovery during these checks favours conservative decisions and can be slow for large libraries.
 
-Only the selected file's episodes are unmonitored. The runner never unmonitors a whole season, empties library trash or triggers a library-wide refresh. It does not infer season completion from the last numbered episode.
+Only the selected file's episodes are unmonitored. After Sonarr accepts the updates, the runner reads the series episode list to confirm the new state and checks it again before deletion. The runner never unmonitors a whole season, empties library trash or triggers a library-wide refresh. It does not infer season completion from the last numbered episode.
 
 ## Outcomes and remaining limits
 
@@ -108,6 +132,43 @@ docker run --rm --env-file .env -v "$PWD/output:/app/output" sonarr-cleanup --ap
 The container defaults to preview. Credentials, local environments, logs and tests are excluded from the image; configuration is supplied at runtime.
 
 The volume above preserves logs when the container is removed. If you change `LOG_FILE`, mount its directory at the corresponding container path.
+
+The included Compose file uses the project's default network. Use reachable service URLs in `.env`. For a service published on the Docker host, use `http://host.docker.internal:PORT`. Run `docker compose run --rm --build sonarr-delete-watched` for a preview, then add `--apply` after review. The service uses the image's default user. To run with a different user, pass `--user UID:GID` to `docker compose run` and give that user write access to the mounted log directory.
+
+If `.env` uses names from a separate Compose network, add that network through a local Compose override. For example, save the following as `docker-compose.override.yml` if the existing network is `sonarr_default`:
+
+```yaml
+services:
+  sonarr-delete-watched:
+    networks:
+      - sonarr
+networks:
+  sonarr:
+    name: sonarr_default
+    external: true
+```
+
+## Disposable integration tests
+
+Run the following from the repository root with Docker Compose v2 and a POSIX shell.
+
+```sh
+./test/lab/lab.sh test
+```
+
+The command builds the current application, starts Sonarr, Plex and Jellyfin, runs the checks, and removes the test containers, network and volumes on exit. Docker retains downloaded images and the build cache. The first run needs internet access to download images and dependencies. The services use an internal network with no published ports. The lab ignores the project `.env` file. It mounts only the test scripts from the host, read-only.
+
+For a step-by-step run, use these commands.
+
+```sh
+./test/lab/lab.sh up
+./test/lab/lab.sh check
+./test/lab/lab.sh down
+```
+
+Use `check` once per fresh lab. It deletes two generated, silent videos. Run `down` after an interrupted setup or manual run. Reserve the Compose project name `sdwe-lab` for these tests. The teardown command removes all volumes in that project.
+
+The lab uses pinned images. Plex scans the files and Jellyfin reads local NFO metadata. While the services are stopped, the lab adds synthetic TVDB identifiers to the Plex database and inserts fixture records into an empty Sonarr database. This avoids external accounts and online metadata matches. The tests mark different episodes as played through the Plex and Jellyfin APIs. They use the application CLI to verify tag controls, preview, deletion, retained episode records and repeat runs. Review the database fixtures when updating the images.
 
 ## Development
 
